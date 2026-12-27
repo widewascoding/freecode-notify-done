@@ -41,6 +41,15 @@ Fixed the parser and committed the change.
 Set `include_summary` to `false` for the old plain ping. `summary_max_chars`
 (default 200) caps the summary length.
 
+## Download (no build needed)
+
+Grab the latest `freecode-notify-done-vX.Y.Z-windows-x64.zip` from
+[Releases](../../releases/latest). Unzip it anywhere and run
+`freecode-notify-done.exe` — no installer, no Rust, and no runtime DLLs
+needed (Windows 10/11, x64).
+
+The rest of this section is only for building from source.
+
 ## Setup
 
 1. Build the release binary:
