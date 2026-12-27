@@ -84,6 +84,9 @@ window). Right-click the bell icon:
 
 - **Start watcher** — checked means watching; uncheck to pause pings.
 - **Send test notification** — sends a phone ping + toast immediately.
+- **Check for updates** — asks GitHub for the latest release; tells you if
+  you're up to date or offers to open the download page when a newer version
+  exists.
 - **Exit program** — stops watching and quits.
 
 CLI flags:
@@ -96,6 +99,7 @@ freecode-notify-done.exe --background    # hidden background watch
 freecode-notify-done.exe --test          # send a test ping
 freecode-notify-done.exe --dry-run       # watch, log what would be sent
 freecode-notify-done.exe --show-topic    # print your subscribe URL
+freecode-notify-done.exe --check-updates # check GitHub for a newer release
 ```
 
 To start at login, create a shortcut to `freecode-notify-done.exe` in your

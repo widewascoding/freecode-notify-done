@@ -59,6 +59,10 @@ mod win32 {
         pub fn CreateMutexW(lpMutexAttributes: *mut c_void, bInitialOwner: i32, lpName: *const u16) -> *mut c_void;
         pub fn GetLastError() -> u32;
         pub fn CloseHandle(hObject: *mut c_void) -> i32;
+        // Update-check UI: message box + open the release page in the browser.
+        pub fn MessageBoxW(hwnd: *mut c_void, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+        pub fn ShellExecuteW(hwnd: *mut c_void, lpOperation: *const u16, lpFile: *const u16,
+                             lpParameters: *const u16, lpDirectory: *const u16, nShowCmd: i32) -> *mut c_void;
     }
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
 }
@@ -827,14 +831,20 @@ fn classify_urgency(outcome: Option<&str>, final_text: Option<&str>) -> Urgency 
 /// Run a child to completion with a hard timeout, killing it if it
 /// overruns. Replaces bare `cmd.output()` (which blocks forever if
 /// PowerShell hangs — stalling the watch thread and tray Stop/Exit
-/// joins). Stdout is discarded; stderr is captured (bounded).
+/// joins). Both stdout and stderr are captured (bounded, small outputs).
 #[cfg(windows)]
 fn run_cmd_bounded(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
     use std::io::Read as _;
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    // Drain stderr on a helper thread so a full pipe can't deadlock a
-    // still-running child (PS errors are short, but be safe).
+    // Drain both pipes on helper threads so a full pipe can't deadlock a
+    // still-running child.
+    let mut out_pipe = child.stdout.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_end(&mut buf); }
+        buf
+    });
     let mut err_pipe = child.stderr.take();
     let err_handle = thread::spawn(move || {
         let mut buf = Vec::new();
@@ -845,26 +855,32 @@ fn run_cmd_bounded(cmd: &mut Command, timeout: Duration) -> Result<std::process:
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let out = out_handle.join().unwrap_or_default();
                 let err = err_handle.join().unwrap_or_default();
-                return Ok(std::process::Output { status, stdout: Vec::new(), stderr: err });
+                return Ok(std::process::Output { status, stdout: out, stderr: err });
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = err_handle.join(); // pipe closes on kill
+                    let _ = out_handle.join(); // pipes close on kill
+                    let _ = err_handle.join();
                     return Err(format!("timed out after {}s", timeout.as_secs()));
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => { let _ = err_handle.join(); return Err(e.to_string()); }
+            Err(e) => {
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e.to_string());
+            }
         }
     }
 }
 
 #[cfg(not(windows))]
 fn run_cmd_bounded(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     match cmd.output() {
         Ok(o) => Ok(o),
         Err(e) => Err(e.to_string()),
@@ -980,6 +996,127 @@ fn notify_desktop(title: &str, message: &str) {
 }
 
 const APP_ID: &str = "FreecodeNotifyDone.Watcher";
+
+// ---------------------------------------------------------- update check
+/// Public GitHub repo whose latest release is checked by "Check for updates".
+const RELEASE_REPO: &str = "widewascoding/freecode-notify-done";
+const RELEASES_PAGE: &str = "https://github.com/widewascoding/freecode-notify-done/releases/latest";
+
+/// Split a version string ("v1.10.0", "1.2.0-beta.1") into numeric parts.
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim()
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .map(|s| s.parse().unwrap_or(0))
+        .collect()
+}
+
+/// True when `latest` is a strictly newer version than `current`.
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let l = version_parts(latest);
+    let c = version_parts(current);
+    for i in 0..l.len().max(c.len()) {
+        let a = l.get(i).copied().unwrap_or(0);
+        let b = c.get(i).copied().unwrap_or(0);
+        if a != b { return a > b; }
+    }
+    false
+}
+
+/// Ask GitHub for the latest release tag + page URL (unauthenticated REST
+/// call via PowerShell; bounded so a hung network can't block the tray).
+#[cfg(windows)]
+fn check_latest_release() -> Result<(String, String), String> {
+    let ps = format!(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/{RELEASE_REPO}/releases/latest' \
+           -Headers @{{ 'User-Agent' = 'freecode-notify-done'; 'Accept' = 'application/vnd.github+json' }}; \
+         Write-Output $r.tag_name; Write-Output $r.html_url"
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let out = run_cmd_bounded(&mut cmd, Duration::from_secs(20))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect::<String>();
+        return Err(if err.is_empty() { "GitHub request failed".into() } else { err });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let tag = lines.next().unwrap_or("").to_string();
+    let url = lines.next().unwrap_or("").to_string();
+    if tag.is_empty() {
+        return Err("GitHub returned no release information".into());
+    }
+    // Only ever open GitHub over HTTPS; otherwise fall back to the
+    // known releases page.
+    let url = if url.starts_with("https://github.com/") { url } else { RELEASES_PAGE.to_string() };
+    Ok((tag, url))
+}
+
+#[cfg(windows)]
+fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Native message box (the app has no console window to print to).
+#[cfg(windows)]
+fn show_msg(text: &str, caption: &str, flags: u32) -> i32 {
+    let t = wide_str(text);
+    let c = wide_str(caption);
+    unsafe { win32::MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags) }
+}
+
+#[cfg(windows)]
+fn open_in_browser(url: &str) {
+    if !url.starts_with("https://") { return; }
+    let op = wide_str("open");
+    let f = wide_str(url);
+    unsafe {
+        win32::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), f.as_ptr(),
+                             std::ptr::null(), std::ptr::null(), 1);
+    }
+}
+
+/// Tray action: check GitHub, then tell the user and (if newer) offer to
+/// open the release download page.
+#[cfg(windows)]
+fn run_update_check_ui() {
+    const MB_OK: u32 = 0x0;
+    const MB_YESNO: u32 = 0x4;
+    const MB_ICONINFORMATION: u32 = 0x40;
+    const MB_ICONWARNING: u32 = 0x30;
+    const IDYES: i32 = 6;
+    let cur = env!("CARGO_PKG_VERSION");
+    match check_latest_release() {
+        Ok((tag, url)) => {
+            if version_is_newer(&tag, cur) {
+                log(&format!("update check: new version {tag} available (current v{cur})"));
+                let msg = format!(
+                    "A new version is available: {tag}\nYou have v{cur}.\n\nOpen the download page?"
+                );
+                if show_msg(&msg, "Freecode Notifier — Update available",
+                            MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                    open_in_browser(&url);
+                }
+            } else {
+                log(&format!("update check: up to date (v{cur}; latest release {tag})"));
+                show_msg(&format!("You're up to date (v{cur}).\nLatest release: {tag}"),
+                         "Freecode Notifier — Up to date", MB_OK | MB_ICONINFORMATION);
+            }
+        }
+        Err(e) => {
+            log(&format!("update check FAILED: {e}"));
+            show_msg(&format!("Couldn't check for updates.\n\n{e}"),
+                     "Freecode Notifier — Update check failed", MB_OK | MB_ICONWARNING);
+        }
+    }
+}
 
 fn notify_all(cfg: &Config, title: &str, message: &str, dry_run: bool) -> bool {
     notify_all_u(cfg, title, message, Urgency::Done, dry_run)
@@ -1358,10 +1495,13 @@ fn run_tray(cfg: Config) {
     let menu = Menu::new();
     let item_start = CheckMenuItem::new("Start watcher", true, false, None);
     let item_test = MenuItem::new("Send test notification", true, None);
+    let item_update = MenuItem::new("Check for updates", true, None);
     let item_exit = MenuItem::new("Exit program", true, None);
     let _ = menu.append(&item_start);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_test);
+    let _ = menu.append(&item_update);
+    let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_exit);
 
     let tray = match TrayIconBuilder::new()
@@ -1416,6 +1556,10 @@ fn run_tray(cfg: Config) {
                                    "If you see this on your phone, notifications work. This was a test.",
                                    false);
                     });
+                } else if ev.id() == item_update.id() {
+                    // Background thread: the GitHub request + message box
+                    // must not freeze the tray message loop.
+                    thread::spawn(run_update_check_ui);
                 } else if ev.id() == item_exit.id() {
                     WATCH_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut g) = worker.lock() {
@@ -1579,6 +1723,21 @@ fn main() {
         out_line(&format!("{}/{}", cfg.server.trim_end_matches('/'), cfg.topic));
         return;
     }
+    #[cfg(windows)]
+    if has("--check-updates") {
+        let cur = env!("CARGO_PKG_VERSION");
+        match check_latest_release() {
+            Ok((tag, url)) => {
+                if version_is_newer(&tag, cur) {
+                    out_line(&format!("UPDATE AVAILABLE: {tag} (you have v{cur}). {url}"));
+                } else {
+                    out_line(&format!("UP TO DATE: v{cur} (latest release {tag})."));
+                }
+            }
+            Err(e) => out_line(&format!("UPDATE CHECK FAILED: {e}")),
+        }
+        return;
+    }
     if has("--test") {
         let ok = notify_all(&cfg, "Test: Freecode watcher",
                             "If you see this on your phone, notifications work. This was a test.",
@@ -1643,4 +1802,21 @@ fn main() {
         }
     }
     run_foreground(&cfg, has("--dry-run"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison() {
+        assert!(version_is_newer("v1.2.0", "1.1.0"));
+        assert!(version_is_newer("v1.10.0", "1.9.9"));
+        assert!(version_is_newer("2.0", "1.9.9"));
+        assert!(version_is_newer("v1.1.0", "1.0.9"));
+        assert!(!version_is_newer("v1.1.0", "1.1.0"));
+        assert!(!version_is_newer("v1.0.0", "1.1.0"));
+        assert!(!version_is_newer("v1.1", "1.1.0"));
+        assert!(version_is_newer("v1.2.0-beta.1", "1.1.0"));
+    }
 }
