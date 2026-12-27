@@ -1,0 +1,10 @@
+# Local runtime files — never publish (private topic, logs, machine paths)
+/config.json
+/watcher.log
+/watcher.log.*
+/watcher.pid
+
+# Build output / binaries
+/target/
+*.exe
+*.pdb

@@ -1,0 +1,13 @@
+{
+  "topic": "",
+  "server": "https://ntfy.sh",
+  "poll_seconds": 2.0,
+  "cooldown_seconds": 20.0,
+  "confirm_seconds": 3.0,
+  "require_busy_seen": true,
+  "include_summary": true,
+  "summary_max_chars": 200,
+  "notify_on_start": false,
+  "title": "Freecode is done ✅",
+  "message": "Freecode finished working and is waiting for you."
+}

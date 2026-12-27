@@ -1,0 +1,19 @@
+[package]
+name = "freecode-notify-done"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "freecode-notify-done"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.19"
+muda = "0.15"
+
+[profile.release]
+opt-level = 3
+
