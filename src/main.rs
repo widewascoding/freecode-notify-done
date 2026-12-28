@@ -887,39 +887,42 @@ fn run_cmd_bounded(cmd: &mut Command, timeout: Duration) -> Result<std::process:
     }
 }
 
-fn ps_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
-
-/// Title for the ntfy header. Keep unicode punctuation that renders
-/// fine via PowerShell/.NET (·, —), collapse whitespace, cap length.
-/// Control chars are dropped; emoji are dropped (they break some
-/// header encoders) but the label text survives intact.
+/// Title for the ntfy HTTP header. Windows PowerShell rejects non-ASCII
+/// header values (an em dash fails with "Specified value has invalid
+/// Control characters"), so keep this strictly printable ASCII: common
+/// punctuation is mapped to '-', everything else non-ASCII is dropped.
+/// Collapse whitespace and cap length.
 fn safe_title(t: &str) -> String {
-    let s: String = t.chars()
-        .filter(|c| !c.is_control() && (*c as u32) < 0x1F000)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let s = s.trim().to_string();
+    let mapped: String = t.chars()
+        .map(|c| match c {
+            '\u{2014}' | '\u{2013}' | '\u{00B7}' | '\u{2022}' => '-', // — – · •
+            _ => c,
+        })
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .collect();
+    let s = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.is_empty() { "Freecode".into() } else { s.chars().take(80).collect() }
 }
 
+/// Send the ntfy push through Windows PowerShell/.NET.
+///
+/// All dynamic text is passed in ENVIRONMENT VARIABLES and the script is a
+/// fixed ASCII string. Never splice the message into the script: answer
+/// text contains typographic apostrophes (I’ll) that PowerShell treats as
+/// quote delimiters, which broke every ping with a parse error.
 fn notify_phone(cfg: &Config, title: &str, message: &str, urgency: Urgency) -> bool {
     let url = format!("{}/{}", cfg.server.trim_end_matches('/'), cfg.topic);
-    let ps = format!(
-        "$ErrorActionPreference='Stop'; $body = {}; \
-         $h = @{{ Title = {}; Priority={}; Tags={} }}; \
-         Invoke-RestMethod -Uri {} -Method Post -Body $body -Headers $h | Out-Null",
-        ps_quote(message),
-        ps_quote(&safe_title(title)),
-        ps_quote(urgency.ntfy_priority()),
-        ps_quote(urgency.tags()),
-        ps_quote(&url)
-    );
+    let ps = "$ErrorActionPreference='Stop'; \
+              $h = @{ Title = $env:FREECODE_NTFY_TITLE; Priority = $env:FREECODE_NTFY_PRIORITY; Tags = $env:FREECODE_NTFY_TAGS }; \
+              Invoke-RestMethod -Uri $env:FREECODE_NTFY_URL -Method Post -Body $env:FREECODE_NTFY_BODY \
+                -ContentType 'text/plain; charset=utf-8' -Headers $h | Out-Null";
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.env("FREECODE_NTFY_URL", &url)
+        .env("FREECODE_NTFY_BODY", message)
+        .env("FREECODE_NTFY_TITLE", safe_title(title))
+        .env("FREECODE_NTFY_PRIORITY", urgency.ntfy_priority())
+        .env("FREECODE_NTFY_TAGS", urgency.tags())
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: never flash a console
     // Bounded: a hung PowerShell must not stall the watch loop (or tray
@@ -961,27 +964,26 @@ fn notify_desktop(title: &str, message: &str) {
     // Toast XML must be a Windows.Data.Xml.Dom.XmlDocument (there is no
     // Windows.UI.Notifications.ToastXmlDocument type — using it made
     // every toast fail; System.Xml.XmlDocument also won't convert).
-    let ps = format!(
-        "$ErrorActionPreference='Stop'; \
-         Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null; \
-         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
-         $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]; \
-         $doc = [Windows.Data.Xml.Dom.XmlDocument]::new(); \
-         $doc.LoadXml({xml_arg}); \
-         try {{ [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{APP_ID}').Show( \
-         [Windows.UI.Notifications.ToastNotification]::new($doc)); }} \
-         catch {{ \
-           $k = 'HKCU:\\Software\\Classes\\AppUserModelId\\{APP_ID}'; \
-           New-Item $k -Force | Out-Null; \
-           Set-ItemProperty $k DisplayName 'Freecode Notifier'; \
-           [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{APP_ID}').Show( \
-           [Windows.UI.Notifications.ToastNotification]::new($doc)); }}",
-        xml_arg = ps_quote(&xml)
-    );
+    // The XML is passed in an environment variable so answer text with
+    // typographic quotes can't break the PowerShell script (same fix as
+    // notify_phone).
+    let ps = "$ErrorActionPreference='Stop'; \
+              Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null; \
+              $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
+              $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]; \
+              $doc = [Windows.Data.Xml.Dom.XmlDocument]::new(); \
+              $doc.LoadXml($env:FREECODE_TOAST_XML); \
+              try { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('FreecodeNotifyDone.Watcher').Show( \
+              [Windows.UI.Notifications.ToastNotification]::new($doc)); } \
+              catch { \
+                $k = 'HKCU:\\Software\\Classes\\AppUserModelId\\FreecodeNotifyDone.Watcher'; \
+                New-Item $k -Force | Out-Null; \
+                Set-ItemProperty $k DisplayName 'Freecode Notifier'; \
+                [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('FreecodeNotifyDone.Watcher').Show( \
+                [Windows.UI.Notifications.ToastNotification]::new($doc)); }";
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.env("FREECODE_TOAST_XML", &xml)
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     match run_cmd_bounded(&mut cmd, Duration::from_secs(15)) {
@@ -994,8 +996,6 @@ fn notify_desktop(title: &str, message: &str) {
         Err(e) => log(&format!("desktop toast FAILED ({e})")),
     }
 }
-
-const APP_ID: &str = "FreecodeNotifyDone.Watcher";
 
 // ---------------------------------------------------------- update check
 /// Public GitHub repo whose latest release is checked by "Check for updates".
@@ -1818,5 +1818,13 @@ mod tests {
         assert!(!version_is_newer("v1.0.0", "1.1.0"));
         assert!(!version_is_newer("v1.1", "1.1.0"));
         assert!(version_is_newer("v1.2.0-beta.1", "1.1.0"));
+    }
+
+    #[test]
+    fn title_header_is_ascii_safe() {
+        let t = safe_title("LOW · no rush — New chat");
+        assert_eq!(t, "LOW - no rush - New chat");
+        assert!(safe_title("DONE — café ✅").is_ascii());
+        assert_eq!(safe_title("   "), "Freecode");
     }
 }
